@@ -169,10 +169,15 @@ extern "C" {
     // frame the model calls blank stays blank. 3.0 is a good starting score.
     //
     // Each phrase is tokenized like the model writes it, from the start of a
-    // word, and also with the case of its first ASCII letter flipped, since
-    // sentence position decides that case. Phrases with characters the model
-    // cannot write are skipped with a warning. The phrases apply to every later
-    // decode with this context; n_phrases = 0 turns boosting off.
+    // word, and also with the case of its first letter flipped (ASCII, Latin-1
+    // and Latin Extended-A: Ö/ö, Š/š), since sentence position decides that
+    // case. Phrases with characters the model cannot write are skipped with a
+    // warning. The phrases apply to every later decode with this context;
+    // n_phrases = 0 turns boosting off.
+    //
+    // Safe to call while other threads decode with the same context: a decode
+    // keeps the phrases it started with. Each decode starts matching anew, so
+    // a phrase split between two calls (audio in chunks) is not boosted.
     // Returns the number of token sequences kept.
     PARAKEET_API int parakeet_set_phrase_boost(
             struct parakeet_context * ctx,

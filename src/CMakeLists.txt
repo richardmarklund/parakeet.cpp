@@ -38,6 +38,7 @@ add_library(parakeet
             parakeet-vad-arch.h
             parakeet.cpp
             parakeet-vad.cpp
+            parakeet-bpe.h
             parakeet-phrase-boost.h
             parakeet-phrase-boost.cpp
             )

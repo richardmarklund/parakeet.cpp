@@ -18,7 +18,7 @@
 // whisper_version() and whisper_print_system_info() are not here, parakeet.h
 // has parakeet_log_set(), parakeet_version() and parakeet_print_system_info().
 //
-// When rebasing onto a new upstream release, diff exactly these parts of
+// When rebasing onto a new whisper.cpp release, diff exactly these parts of
 // src/whisper.cpp between the two releases and apply the changes here.
 
 #include "parakeet-vad.h"

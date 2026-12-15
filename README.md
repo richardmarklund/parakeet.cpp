@@ -56,7 +56,7 @@ Names and domain words the model rarely saw can be boosted: a text file with one
 ./build/bin/parakeet-cli -m models/parakeet-v3-q8_0.bin --phrases phrases.txt --phrase-boost 3.0 audio.wav
 ```
 
-Each token that continues a phrase the model has already begun gets the score added to its logit before the greedy pick, from the phrase's second token on; a match that breaks gives its bonus back (`parakeet_set_phrase_boost()` in `parakeet.h`, shallow fusion over an Aho-Corasick automaton, the same as in transcribe.cpp). The model has to start a phrase itself, so a name does not replace unrelated speech, and blank frames stay blank. Phrases also match with the case of their first letter flipped. The default score is 3.0, as in transcribe.cpp.
+Each token that continues a phrase the model has already begun gets the score added to its logit before the greedy pick, from the phrase's second token on; a match that breaks gives its bonus back (`parakeet_set_phrase_boost()` in `parakeet.h`, shallow fusion over an Aho-Corasick automaton, the same as in transcribe.cpp). The model has to start a phrase itself, so a name does not replace unrelated speech, and blank frames stay blank. Phrases also match with the case of their first letter flipped, Ö and Š included. Matching starts anew with each call, so a phrase split between two chunks of audio is not boosted. The default score is 3.0, as in transcribe.cpp.
 
 On a Swedish fine-tune of v3 with 573 phrases it takes the word error rate on voice commands from 10.2% to 7.0% at the same speed; see [Measurements](#measurements).
 

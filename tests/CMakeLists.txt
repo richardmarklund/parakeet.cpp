@@ -16,6 +16,13 @@ target_include_directories(${PHRASE_BOOST_TEST} PRIVATE ../src)
 add_test(NAME ${PHRASE_BOOST_TEST} COMMAND ${PHRASE_BOOST_TEST})
 set_tests_properties(${PHRASE_BOOST_TEST} PROPERTIES LABELS "unit")
 
+# SentencePiece BPE merging (pure host, no model)
+set(BPE_TEST test-bpe)
+add_executable(${BPE_TEST} ${BPE_TEST}.cpp)
+target_include_directories(${BPE_TEST} PRIVATE ../src)
+add_test(NAME ${BPE_TEST} COMMAND ${BPE_TEST})
+set_tests_properties(${BPE_TEST} PROPERTIES LABELS "unit")
+
 # VAD test tests VAD in isolation
 set(VAD_TEST test-vad)
 add_executable(${VAD_TEST} ${VAD_TEST}.cpp)

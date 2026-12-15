@@ -1,5 +1,6 @@
 #include "parakeet.h"
 #include "parakeet-arch.h"
+#include "parakeet-bpe.h"
 #include "parakeet-phrase-boost.h"
 
 #include "ggml.h"
@@ -21,6 +22,8 @@
 #include <functional>
 #include <cctype>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <random>
 #include <set>
 #include <string>
@@ -543,8 +546,11 @@ struct parakeet_context {
 
     parakeet_mel_cache mel_cache;
 
-    // see parakeet_set_phrase_boost(); empty when boosting is off
-    parakeet_boost::PhraseBoost boost;
+    // see parakeet_set_phrase_boost(); null when boosting is off. Replaced
+    // whole under boost_mutex, so a decode that has taken a copy of the
+    // pointer keeps its phrases while another thread sets new ones.
+    std::shared_ptr<const parakeet_boost::PhraseBoost> boost;
+    std::mutex                                         boost_mutex;
 
     std::string path_model;
 };
@@ -558,14 +564,6 @@ struct parakeet_global {
 static parakeet_global g_state;
 
 static const std::string PARAKEET_SPM_SPACE = "\xE2\x96\x81";
-
-static inline int utf8_codepoint_len(unsigned char c) {
-    if ((c & 0x80) == 0x00) return 1;
-    if ((c & 0xE0) == 0xC0) return 2;
-    if ((c & 0xF0) == 0xE0) return 3;
-    if ((c & 0xF8) == 0xF0) return 4;
-    return 1;
-}
 
 static bool is_sentencepiece_control(const std::string & piece) {
     return piece == "<unk>" || piece == "<s>" || piece == "</s>" || piece == "[BLANK]";
@@ -2705,7 +2703,12 @@ static bool parakeet_decode(
     PARAKEET_LOG_DEBUG("parakeet_decode: starting decode with n_frames=%d\n", n_frames);
 
     // phrase boosting state; untouched when no phrases are set
-    const parakeet_boost::PhraseBoost * boost = pctx.boost.empty() ? nullptr : &pctx.boost;
+    std::shared_ptr<const parakeet_boost::PhraseBoost> boost_owner;
+    {
+        std::lock_guard<std::mutex> lock(pctx.boost_mutex);
+        boost_owner = pctx.boost;
+    }
+    const parakeet_boost::PhraseBoost * boost = boost_owner && !boost_owner->empty() ? boost_owner.get() : nullptr;
     int boost_state = parakeet_boost::PhraseBoost::root;
     std::vector<float> boosted;
 
@@ -3123,44 +3126,18 @@ static bool log_mel_spectrogram(
     return true;
 }
 
-// SentencePiece BPE: start from single characters and keep merging the
-// adjacent pair whose concatenation is a piece, best score first, leftmost on
-// a tie. The ggml file carries no scores, but in a SentencePiece BPE
-// vocabulary the score falls as the id rises (pieces are stored in merge
-// order), so the lowest id wins. A character the vocabulary lacks becomes the
-// unknown token. This gives the pieces the model itself writes, which a
-// longest-match split often does not ("▁tän d" for "▁t änd").
+// SentencePiece BPE (parakeet-bpe.h): merge adjacent symbols into pieces,
+// lowest id first, since the ggml file carries no scores and a SentencePiece
+// BPE vocabulary is stored in merge order. A character the vocabulary lacks
+// becomes the unknown token. This gives the pieces the model itself writes,
+// which a longest-match split often does not ("▁tän d" for "▁t änd").
 static std::vector<parakeet_vocab::id> tokenize(const parakeet_vocab & vocab, const std::string & text) {
-    const std::string normalized = sentencepiece_normalize(text);
-
-    std::vector<std::string> symbols;
-    for (size_t i = 0; i < normalized.size();) {
-        const size_t len = std::min((size_t) utf8_codepoint_len(static_cast<unsigned char>(normalized[i])), normalized.size() - i);
-        symbols.push_back(normalized.substr(i, len));
-        i += len;
-    }
-
     const auto piece_id = [&vocab](const std::string & piece) -> parakeet_vocab::id {
         const auto it = vocab.token_to_id.find(piece);
         return (it == vocab.token_to_id.end() || is_sentencepiece_control(it->first)) ? -1 : it->second;
     };
 
-    while (symbols.size() > 1) {
-        int best = -1;
-        parakeet_vocab::id best_id = 0;
-        for (size_t i = 0; i + 1 < symbols.size(); ++i) {
-            const parakeet_vocab::id id = piece_id(symbols[i] + symbols[i + 1]);
-            if (id >= 0 && (best < 0 || id < best_id)) {
-                best    = (int) i;
-                best_id = id;
-            }
-        }
-        if (best < 0) {
-            break;
-        }
-        symbols[best] += symbols[best + 1];
-        symbols.erase(symbols.begin() + best + 1);
-    }
+    const std::vector<std::string> symbols = parakeet_bpe::merge(sentencepiece_normalize(text), piece_id);
 
     std::vector<parakeet_vocab::id> tokens;
     tokens.reserve(symbols.size());
@@ -3665,19 +3642,60 @@ int parakeet_token_count(struct parakeet_context * ctx, const char * text) {
     return -parakeet_tokenize(ctx, text, NULL, 0);
 }
 
-// `phrase` with the case of its first letter flipped ("Postgres" -> "postgres"),
-// or "" when it does not start with an ASCII letter.
+// The other case of a Latin letter, or 0 when `cp` has none here: ASCII,
+// Latin-1 (å ä ö é ü ø æ ...) and Latin Extended-A (š ž č ł ő ...).
+static uint32_t flip_latin_case(uint32_t cp) {
+    if (cp >= 'a' && cp <= 'z') return cp - 'a' + 'A';
+    if (cp >= 'A' && cp <= 'Z') return cp - 'A' + 'a';
+    if (cp >= 0xC0 && cp <= 0xDE && cp != 0xD7) return cp + 0x20; // × is not a letter
+    if (cp >= 0xE0 && cp <= 0xFE && cp != 0xF7) return cp - 0x20; // ÷ neither
+    if (cp == 0xFF)  return 0x178;                                 // ÿ Ÿ
+    if (cp == 0x178) return 0xFF;
+    // Latin Extended-A comes in pairs, upper case first, on even code points
+    // here and on odd ones in the two runs between.
+    if ((cp >= 0x100 && cp <= 0x12F) || (cp >= 0x132 && cp <= 0x137) || (cp >= 0x14A && cp <= 0x177)) return cp ^ 1;
+    if ((cp >= 0x139 && cp <= 0x148) || (cp >= 0x179 && cp <= 0x17E)) return (cp & 1) ? cp + 1 : cp - 1;
+    return 0;
+}
+
+// `phrase` with the case of its first letter flipped ("Postgres" -> "postgres",
+// "Östra" -> "östra"), or "" when it does not start with a letter that
+// flip_latin_case() knows.
 static std::string flip_first_letter(const std::string & phrase) {
-    std::string out = phrase;
-    const char c = out.empty() ? 0 : out[0];
-    if (c >= 'a' && c <= 'z') {
-        out[0] = static_cast<char>(c - 'a' + 'A');
-    } else if (c >= 'A' && c <= 'Z') {
-        out[0] = static_cast<char>(c - 'A' + 'a');
-    } else {
+    if (phrase.empty()) {
         return "";
     }
-    return out;
+    const unsigned char c0 = static_cast<unsigned char>(phrase[0]);
+    if (c0 < 0x80) {
+        const uint32_t f = flip_latin_case(c0);
+        return f ? static_cast<char>(f) + phrase.substr(1) : "";
+    }
+    // Everything flip_latin_case() knows above ASCII is two bytes of UTF-8,
+    // both ways.
+    if ((c0 & 0xE0) != 0xC0 || phrase.size() < 2 || (static_cast<unsigned char>(phrase[1]) & 0xC0) != 0x80) {
+        return "";
+    }
+    const uint32_t cp = ((c0 & 0x1Fu) << 6) | (static_cast<unsigned char>(phrase[1]) & 0x3Fu);
+    const uint32_t f  = flip_latin_case(cp);
+    if (f == 0) {
+        return "";
+    }
+    std::string out;
+    out += static_cast<char>(0xC0 | (f >> 6));
+    out += static_cast<char>(0x80 | (f & 0x3F));
+    return out + phrase.substr(2);
+}
+
+// Builds the automaton outside the lock and swaps it in, so decodes already
+// running keep the one they started with.
+static void set_phrase_boost(parakeet_context * ctx, const std::vector<std::vector<int32_t>> & sequences, float score) {
+    std::shared_ptr<parakeet_boost::PhraseBoost> boost;
+    if (!sequences.empty()) {
+        boost = std::make_shared<parakeet_boost::PhraseBoost>();
+        boost->build(sequences, score);
+    }
+    std::lock_guard<std::mutex> lock(ctx->boost_mutex);
+    ctx->boost = boost;
 }
 
 int parakeet_set_phrase_boost(
@@ -3711,7 +3729,7 @@ int parakeet_set_phrase_boost(
         }
     }
 
-    ctx->boost.build(sequences, score);
+    set_phrase_boost(ctx, sequences, score);
     return (int) sequences.size();
 }
 
@@ -3729,7 +3747,7 @@ int parakeet_set_phrase_boost_tokens(
         }
     }
 
-    ctx->boost.build(sequences, score);
+    set_phrase_boost(ctx, sequences, score);
     return (int) sequences.size();
 }
 
