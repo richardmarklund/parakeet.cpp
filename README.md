@@ -10,7 +10,7 @@ It is not affiliated with NVIDIA, with the whisper.cpp project, or with other pr
 
 - `src/parakeet.cpp`, `include/parakeet.h`: the Parakeet TDT model (encoder, prediction network, joint, greedy TDT decoding, token timestamps).
 - `src/parakeet-phrase-boost.cpp`: phrase boosting for the decoder, ported from transcribe.cpp.
-- `src/parakeet-vad.cpp`, `include/parakeet-vad.h`: the Silero VAD (`parakeet_vad_*`), moved out of upstream's `whisper.cpp`.
+- `src/parakeet-vad.cpp`, `include/parakeet-vad.h`: the Silero VAD (`parakeet_vad_*`), moved out of whisper.cpp's `src/whisper.cpp`.
 - `ggml/`: the tensor library, as vendored by whisper.cpp, with two small changes listed below.
 - `examples/parakeet-cli`, `examples/parakeet-quantize`, `examples/parakeet-vad-speech-segments`.
 - `models/convert-parakeet-to-ggml.py`: converts a `.nemo` checkpoint to the ggml format.
@@ -62,7 +62,7 @@ On a Swedish fine-tune of v3 with 573 phrases it takes the word error rate on vo
 
 ## What the fork changes
 
-Against upstream whisper.cpp v1.9.6, all in `src/parakeet.cpp` unless noted:
+Against whisper.cpp v1.9.6, all in `src/parakeet.cpp` unless noted:
 
 - **Decoder on the CPU, also when the encoder runs on a GPU.** The prediction and joint networks run one small graph per step, hundreds per clip. On a GPU, dispatching each one costs more than computing it.
 - **Positional projections cached between encodes**, on the GPU when there is one.
@@ -75,36 +75,36 @@ Against upstream whisper.cpp v1.9.6, all in `src/parakeet.cpp` unless noted:
 - **BatchNorm with eps.** The conformer convolution module divided by `sqrt(running_var)`; NeMo divides by `sqrt(running_var + 1e-5)`. Stock v3 has two channels with a near-zero running variance and barely notices, but fine-tunes can have hundreds, and then whole words disappear.
 - **Phrase boosting** (above), and `parakeet_tokenize()` splits text with SentencePiece BPE merges instead of by longest match, so it gives the pieces the model writes.
 
-Without phrases, on CPU the text is identical to upstream except where the BatchNorm eps matters: 1 of 292 LibriSpeech test-clean transcripts with stock v3, a name that both get wrong.
+Without phrases, on CPU the text is identical to whisper.cpp except where the BatchNorm eps matters: 1 of 292 LibriSpeech test-clean transcripts with stock v3, a name that both get wrong.
 
 ## Measurements
 
 One 22 s English clip, parakeet-tdt-0.6b-v2. Time is mel + encoder + decoder, model load excluded, average of five clips after a warm-up, three rounds; ranges show the spread between rounds. Measured 2026-12-13.
 
-"upstream" is whisper.cpp v1.9.6 (`96ec4d98`). "transcribe.cpp" is `fcdf11c` (release 0.6.0) with its own published GGUF models, so the quantization is not the same file format as ours: Q4_K_M and Q8_0 there, q4_0 here. Each project was built with its default flags for the machine (`-march=native` on x86).
+"whisper.cpp" is v1.9.6 (`96ec4d98`). "transcribe.cpp" is `fcdf11c` (release 0.6.0) with its own published GGUF models, so the quantization is not the same file format as ours: Q4_K_M and Q8_0 there, q4_0 here. Each project was built with its default flags for the machine (`-march=native` on x86).
 
 **Desktop GPU**
 
-| | upstream | this fork | transcribe.cpp |
+| | whisper.cpp | this fork | transcribe.cpp |
 |---|---|---|---|
 | Apple M5, Metal | 187–190 ms | **106–108 ms** | 161 ms |
 | RTX 3060 Ti, Vulkan | 88–90 ms | **64–65 ms** | 107–108 ms |
 
 **Desktop CPU, 4 threads**
 
-| | upstream q4_0 | this fork q4_0 | transcribe.cpp Q4_K_M | transcribe.cpp Q8_0 |
+| | whisper.cpp q4_0 | this fork q4_0 | transcribe.cpp Q4_K_M | transcribe.cpp Q8_0 |
 |---|---|---|---|---|
 | Intel i5-11400F (AVX-512) | 944–973 ms | **744–782 ms** | 822–840 ms | 1 187–1 268 ms |
 | Apple M5 | 483–514 ms | **423–451 ms** | 1 277–1 350 ms | 1 015–1 088 ms |
 | Intel i5-8250U (AVX2, 2017 laptop) | 2 129–2 155 ms | **1 721–1 729 ms** | not measured | not measured |
 
-On x86 the fork is about 1.25 times faster than upstream on both machines, and about 1.1 times on the M5. The quantized matrix products, which take three quarters of the time, are the same code; the gain is in everything around them. With 6 threads on the i5-11400F: upstream 741–746 ms, fork 581–589 ms, transcribe.cpp 676–689 ms. With all 8 hardware threads on the i5-8250U: upstream 2 042–2 076 ms, fork 1 579–1 587 ms. The text is identical to upstream on all three machines.
+On x86 the fork is about 1.25 times faster than whisper.cpp on both machines, and about 1.1 times on the M5. The quantized matrix products, which take three quarters of the time, are the same code; the gain is in everything around them. With 6 threads on the i5-11400F: whisper.cpp 741–746 ms, fork 581–589 ms, transcribe.cpp 676–689 ms. With all 8 hardware threads on the i5-8250U: whisper.cpp 2 042–2 076 ms, fork 1 579–1 587 ms. The text is identical to whisper.cpp on all three machines.
 
-The upstream and fork columns were measured in the same session per machine; the transcribe.cpp columns come from an earlier session the same day. The i5-8250U runs Pop!_OS 24.04 with GCC.
+The whisper.cpp and fork columns were measured in the same session per machine; the transcribe.cpp columns come from an earlier session the same day. The i5-8250U runs Pop!_OS 24.04 with GCC.
 
 **Phones** (times real time, higher is better; measured inside the app)
 
-| | upstream | this fork |
+| | whisper.cpp | this fork |
 |---|---|---|
 | iPhone 13 (A15), first run / sustained | 20× / 20× | 37× / 35× |
 | Galaxy A53 (Exynos 1280, 2 threads), first run / sustained | 4.4× / 3.2× | 7.5× / 6.9× |
@@ -113,13 +113,13 @@ The iPhone baseline is the official v1.9.6 xcframework; the fork is built with `
 
 **When the cores are busy**
 
-| | upstream | this fork |
+| | whisper.cpp | this fork |
 |---|---|---|
 | Windows (MSVC), 8 threads on 6 cores, 2 clips | about 260 s | 15 s |
 | Linux, 6 threads on 4 cores, 2 clips | 24.9 s | 4.0–4.2 s |
 | CPU time burnt in the second after a call, 4 threads | 730 ms | 1 ms |
 
-The Windows row and the CPU-time row compare against the fork before its thread changes, where the waiting code was still upstream's. The first two rows are the cost of asking for more threads than there are free cores. The fork no longer stalls, but it is still slower than asking for the right number (3.4 s with 6 threads on the Windows machine), so pick the thread count with care.
+The Windows row and the CPU-time row compare against the fork before its thread changes, where the waiting code was still whisper.cpp's. The first two rows are the cost of asking for more threads than there are free cores. The fork no longer stalls, but it is still slower than asking for the right number (3.4 s with 6 threads on the Windows machine), so pick the thread count with care.
 
 **Phrase boosting on a fine-tuned model (CUDA)**
 
@@ -138,9 +138,9 @@ Before the BatchNorm eps fix the same q8_0 file without phrases gave 12.7%: it d
 
 Not measured: CUDA with stock models, AMD and Intel GPUs, x86 without AVX2, and energy on phones.
 
-## Relation to upstream
+## Relation to whisper.cpp
 
-The fork is rebased onto whisper.cpp releases. `src/parakeet.cpp` and `include/parakeet.h` stay at upstream's paths so that upstream changes to them apply. The VAD is a copy of the relevant parts of upstream's `src/whisper.cpp`; the header comment in `src/parakeet-vad.cpp` lists which parts, so that upstream fixes can be carried over.
+The fork is rebased onto whisper.cpp releases. `src/parakeet.cpp` and `include/parakeet.h` stay at whisper.cpp's paths so that whisper.cpp's changes to them apply. The VAD is a copy of the relevant parts of whisper.cpp's `src/whisper.cpp`; the header comment in `src/parakeet-vad.cpp` lists which parts, so that whisper.cpp's fixes can be carried over.
 
 ## Licence
 
