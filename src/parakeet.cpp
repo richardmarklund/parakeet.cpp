@@ -1,5 +1,6 @@
 #include "parakeet.h"
 #include "parakeet-arch.h"
+#include "parakeet-phrase-boost.h"
 
 #include "ggml.h"
 #include "ggml-cpp.h"
@@ -541,6 +542,9 @@ struct parakeet_context {
     parakeet_state * state = nullptr;
 
     parakeet_mel_cache mel_cache;
+
+    // see parakeet_set_phrase_boost(); empty when boosting is off
+    parakeet_boost::PhraseBoost boost;
 
     std::string path_model;
 };
@@ -2094,7 +2098,10 @@ static struct ggml_cgraph * parakeet_build_graph_encode(parakeet_context & pctx,
             ggml_format_name(cur, "enc_%d_conv_1d_dw", il);
 
             cur = ggml_sub(ctx0, cur, layer.conv_bn_mean);
-            struct ggml_tensor * std = ggml_sqrt(ctx0, layer.conv_bn_var);
+            // BatchNorm1d divides by sqrt(running_var + eps), eps = 1e-5 as in
+            // NeMo. Without eps a channel whose running_var is near zero is
+            // scaled up by orders of magnitude.
+            struct ggml_tensor * std = ggml_sqrt(ctx0, ggml_scale_bias(ctx0, layer.conv_bn_var, 1.0f, 1e-5f));
             cur = ggml_div(ctx0, cur, std);
             cur = ggml_add(ctx0, ggml_mul(ctx0, cur, layer.conv_bn_w), layer.conv_bn_b);
             ggml_format_name(cur, "enc_%d_conv_bn", il);
@@ -2697,6 +2704,11 @@ static bool parakeet_decode(
 
     PARAKEET_LOG_DEBUG("parakeet_decode: starting decode with n_frames=%d\n", n_frames);
 
+    // phrase boosting state; untouched when no phrases are set
+    const parakeet_boost::PhraseBoost * boost = pctx.boost.empty() ? nullptr : &pctx.boost;
+    int boost_state = parakeet_boost::PhraseBoost::root;
+    std::vector<float> boosted;
+
     batch.n_tokens  = 1;
     batch.token[0]  = last_token;
     batch.logits[0] = 1;
@@ -2742,6 +2754,17 @@ static bool parakeet_decode(
             }
         }
 
+        // Phrase boosting only picks between non-blank tokens: a frame the
+        // model calls blank stays blank. The token's probability stays the
+        // model's own.
+        if (boost != nullptr && best_token != blank_id) {
+            boosted.assign(pstate.logits.begin(), pstate.logits.begin() + n_vocab_logits);
+            boost->apply(boost_state, boosted.data(), n_vocab_logits, blank_id);
+            boosted[blank_id] = -INFINITY;
+            best_token = (int) (std::max_element(boosted.begin(), boosted.end()) - boosted.begin());
+            max_logit  = pstate.logits[best_token];
+        }
+
         // find the max index of the duration logits, and look up that index
         // value in the tdt_durations array to get the actual duration value.
         int best_duration_idx = 0;
@@ -2785,6 +2808,9 @@ static bool parakeet_decode(
         }
 
         last_token = best_token;
+        if (boost != nullptr) {
+            boost_state = boost->next(boost_state, best_token);
+        }
 
         // advance predictor for the non-blank token.
         batch.token[0] = last_token;
@@ -3097,33 +3123,53 @@ static bool log_mel_spectrogram(
     return true;
 }
 
+// SentencePiece BPE: start from single characters and keep merging the
+// adjacent pair whose concatenation is a piece, best score first, leftmost on
+// a tie. The ggml file carries no scores, but in a SentencePiece BPE
+// vocabulary the score falls as the id rises (pieces are stored in merge
+// order), so the lowest id wins. A character the vocabulary lacks becomes the
+// unknown token. This gives the pieces the model itself writes, which a
+// longest-match split often does not ("▁tän d" for "▁t änd").
 static std::vector<parakeet_vocab::id> tokenize(const parakeet_vocab & vocab, const std::string & text) {
-    std::vector<parakeet_vocab::id> tokens;
     const std::string normalized = sentencepiece_normalize(text);
 
-    size_t i = 0;
-    while (i < normalized.size()) {
-        const size_t remaining = normalized.size() - i;
-        const size_t max_len = std::min(vocab.max_token_length, remaining);
+    std::vector<std::string> symbols;
+    for (size_t i = 0; i < normalized.size();) {
+        const size_t len = std::min((size_t) utf8_codepoint_len(static_cast<unsigned char>(normalized[i])), normalized.size() - i);
+        symbols.push_back(normalized.substr(i, len));
+        i += len;
+    }
 
-        bool found = false;
-        for (size_t len = max_len; len > 0; --len) {
-            const auto it = vocab.token_to_id.find(normalized.substr(i, len));
-            if (it != vocab.token_to_id.end() && !is_sentencepiece_control(it->first)) {
-                tokens.push_back(it->second);
-                i += len;
-                found = true;
-                break;
+    const auto piece_id = [&vocab](const std::string & piece) -> parakeet_vocab::id {
+        const auto it = vocab.token_to_id.find(piece);
+        return (it == vocab.token_to_id.end() || is_sentencepiece_control(it->first)) ? -1 : it->second;
+    };
+
+    while (symbols.size() > 1) {
+        int best = -1;
+        parakeet_vocab::id best_id = 0;
+        for (size_t i = 0; i + 1 < symbols.size(); ++i) {
+            const parakeet_vocab::id id = piece_id(symbols[i] + symbols[i + 1]);
+            if (id >= 0 && (best < 0 || id < best_id)) {
+                best    = (int) i;
+                best_id = id;
             }
         }
+        if (best < 0) {
+            break;
+        }
+        symbols[best] += symbols[best + 1];
+        symbols.erase(symbols.begin() + best + 1);
+    }
 
-        if (!found) {
-            if (vocab.token_unk >= 0) {
-                tokens.push_back(vocab.token_unk);
-            }
-
-            const unsigned char c = static_cast<unsigned char>(normalized[i]);
-            i += utf8_codepoint_len(c);
+    std::vector<parakeet_vocab::id> tokens;
+    tokens.reserve(symbols.size());
+    for (const std::string & symbol : symbols) {
+        const parakeet_vocab::id id = piece_id(symbol);
+        if (id >= 0) {
+            tokens.push_back(id);
+        } else if (vocab.token_unk >= 0) {
+            tokens.push_back(vocab.token_unk);
         }
     }
 
@@ -3617,6 +3663,74 @@ int parakeet_tokenize(struct parakeet_context * ctx, const char * text, parakeet
 
 int parakeet_token_count(struct parakeet_context * ctx, const char * text) {
     return -parakeet_tokenize(ctx, text, NULL, 0);
+}
+
+// `phrase` with the case of its first letter flipped ("Postgres" -> "postgres"),
+// or "" when it does not start with an ASCII letter.
+static std::string flip_first_letter(const std::string & phrase) {
+    std::string out = phrase;
+    const char c = out.empty() ? 0 : out[0];
+    if (c >= 'a' && c <= 'z') {
+        out[0] = static_cast<char>(c - 'a' + 'A');
+    } else if (c >= 'A' && c <= 'Z') {
+        out[0] = static_cast<char>(c - 'A' + 'a');
+    } else {
+        return "";
+    }
+    return out;
+}
+
+int parakeet_set_phrase_boost(
+        struct parakeet_context * ctx,
+             const char * const * phrases,
+                              int n_phrases,
+                            float score) {
+    std::vector<std::vector<int32_t>> sequences;
+    for (int i = 0; i < n_phrases; ++i) {
+        std::string phrase = phrases[i] ? phrases[i] : "";
+        const size_t b = phrase.find_first_not_of(" \t\r\n");
+        const size_t e = phrase.find_last_not_of(" \t\r\n");
+        phrase = b == std::string::npos ? "" : phrase.substr(b, e - b + 1);
+        if (phrase.empty()) {
+            continue;
+        }
+
+        const std::string variants[2] = { phrase, flip_first_letter(phrase) };
+        for (const std::string & variant : variants) {
+            if (variant.empty()) {
+                continue;
+            }
+            const std::vector<parakeet_vocab::id> ids = tokenize(ctx->vocab, variant);
+            if (std::find(ids.begin(), ids.end(), ctx->vocab.token_unk) != ids.end()) {
+                if (&variant == &variants[0]) {
+                    PARAKEET_LOG_WARN("%s: '%s' has characters the model cannot write; skipped\n", __func__, phrase.c_str());
+                }
+                break;
+            }
+            sequences.emplace_back(ids.begin(), ids.end());
+        }
+    }
+
+    ctx->boost.build(sequences, score);
+    return (int) sequences.size();
+}
+
+int parakeet_set_phrase_boost_tokens(
+        struct parakeet_context * ctx,
+           const parakeet_token * tokens,
+                      const int * n_tokens,
+                              int n_phrases,
+                            float score) {
+    std::vector<std::vector<int32_t>> sequences;
+    for (int i = 0; i < n_phrases; ++i) {
+        if (n_tokens[i] > 0) {
+            sequences.emplace_back(tokens, tokens + n_tokens[i]);
+            tokens += n_tokens[i];
+        }
+    }
+
+    ctx->boost.build(sequences, score);
+    return (int) sequences.size();
 }
 
 int parakeet_model_n_vocab(struct parakeet_context * ctx) {

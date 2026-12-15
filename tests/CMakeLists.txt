@@ -9,6 +9,13 @@ target_link_libraries(${UTF8_TEST} PRIVATE common)
 add_test(NAME ${UTF8_TEST} COMMAND ${UTF8_TEST})
 set_tests_properties(${UTF8_TEST} PROPERTIES LABELS "unit")
 
+# Phrase boosting automaton (pure host, no model)
+set(PHRASE_BOOST_TEST test-phrase-boost)
+add_executable(${PHRASE_BOOST_TEST} ${PHRASE_BOOST_TEST}.cpp ../src/parakeet-phrase-boost.cpp)
+target_include_directories(${PHRASE_BOOST_TEST} PRIVATE ../src)
+add_test(NAME ${PHRASE_BOOST_TEST} COMMAND ${PHRASE_BOOST_TEST})
+set_tests_properties(${PHRASE_BOOST_TEST} PROPERTIES LABELS "unit")
+
 # VAD test tests VAD in isolation
 set(VAD_TEST test-vad)
 add_executable(${VAD_TEST} ${VAD_TEST}.cpp)

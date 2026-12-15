@@ -160,6 +160,35 @@ extern "C" {
     // Equivalent to: -parakeet_tokenize(ctx, text, NULL, 0)
     int parakeet_token_count(struct parakeet_context * ctx, const char * text);
 
+    // Phrase boosting: bias the greedy decoder towards the given phrases (names,
+    // domain words) by adding `score` to the logit of each token that continues
+    // a phrase the model has already begun, from its second token on (shallow
+    // fusion over an Aho-Corasick automaton, as in transcribe.cpp). The model
+    // must start a phrase by itself, so a boosted name does not replace
+    // unrelated speech. Only the choice between non-blank tokens changes: a
+    // frame the model calls blank stays blank. 3.0 is a good starting score.
+    //
+    // Each phrase is tokenized like the model writes it, from the start of a
+    // word, and also with the case of its first ASCII letter flipped, since
+    // sentence position decides that case. Phrases with characters the model
+    // cannot write are skipped with a warning. The phrases apply to every later
+    // decode with this context; n_phrases = 0 turns boosting off.
+    // Returns the number of token sequences kept.
+    PARAKEET_API int parakeet_set_phrase_boost(
+            struct parakeet_context * ctx,
+                 const char * const * phrases,
+                                  int n_phrases,
+                                float score);
+
+    // The same with phrases already tokenized: n_phrases token sequences stored
+    // back to back in `tokens`, with their lengths in `n_tokens`.
+    PARAKEET_API int parakeet_set_phrase_boost_tokens(
+            struct parakeet_context * ctx,
+               const parakeet_token * tokens,
+                          const int * n_tokens,
+                                  int n_phrases,
+                                float score);
+
     PARAKEET_API int parakeet_n_len           (struct parakeet_context * ctx); // mel length
     PARAKEET_API int parakeet_n_len_from_state(struct parakeet_state * state); // mel length
     PARAKEET_API int parakeet_n_vocab         (struct parakeet_context * ctx);

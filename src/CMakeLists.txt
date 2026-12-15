@@ -38,6 +38,8 @@ add_library(parakeet
             parakeet-vad-arch.h
             parakeet.cpp
             parakeet-vad.cpp
+            parakeet-phrase-boost.h
+            parakeet-phrase-boost.cpp
             )
 
 target_include_directories(parakeet PUBLIC . ../include)

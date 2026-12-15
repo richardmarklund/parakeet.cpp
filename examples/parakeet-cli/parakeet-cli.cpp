@@ -21,6 +21,9 @@ struct parakeet_params {
 
     std::string model       = "models/ggml-parakeet-tdt-0.6b-v3.bin";
     std::string output_file = "";
+    std::string phrases     = "";
+
+    float phrase_boost = 3.0f;
     std::vector<std::string> fname_inp = {};
 };
 
@@ -63,6 +66,8 @@ static bool parakeet_params_parse(int argc, char ** argv, parakeet_params & para
         else if (arg == "-otxt" || arg == "--output-txt")      { params.output_txt        = true; }
         else if (arg == "-of"   || arg == "--output-file")     { params.output_file       = ARGV_NEXT; }
         else if (arg == "-np"   || arg == "--no-prints")       { params.no_prints         = true; }
+        else if (arg == "-ph"   || arg == "--phrases")         { params.phrases           = ARGV_NEXT; }
+        else if (arg == "-pb"   || arg == "--phrase-boost")    { params.phrase_boost      = std::stof(ARGV_NEXT); }
         else {
             fprintf(stderr, "error: unknown argument: %s\n", arg.c_str());
             parakeet_print_usage(argc, argv, params);
@@ -89,6 +94,8 @@ static void parakeet_print_usage(int /*argc*/, char ** argv, const parakeet_para
     fprintf(stderr, "  -otxt,  --output-txt        [%-7s] output result in a text file\n",                params.output_txt ? "true" : "false");
     fprintf(stderr, "  -of,    --output-file FILE  [%-7s] output file path (without file extension)\n",   "");
     fprintf(stderr, "  -np,    --no-prints         [%-7s] do not print anything other than the results\n", params.no_prints ? "true" : "false");
+    fprintf(stderr, "  -ph,    --phrases FILE      [%-7s] phrases to boost, one per line ('#' starts a comment)\n", "");
+    fprintf(stderr, "  -pb N,  --phrase-boost N    [%-7.1f] logit bonus per matched token of a phrase\n",       params.phrase_boost);
     fprintf(stderr, "\n");
 }
 
@@ -138,6 +145,29 @@ int main(int argc, char ** argv) {
     if (pctx == nullptr) {
         fprintf(stderr, "error: failed to load Parakeet model from '%s'\n", params.model.c_str());
         return 1;
+    }
+
+    if (!params.phrases.empty()) {
+        std::ifstream fin(params.phrases);
+        if (!fin) {
+            fprintf(stderr, "error: failed to open phrases file '%s'\n", params.phrases.c_str());
+            parakeet_free(pctx);
+            return 1;
+        }
+        std::vector<std::string> lines;
+        for (std::string line; std::getline(fin, line);) {
+            if (!line.empty() && line[0] != '#') {
+                lines.push_back(line);
+            }
+        }
+        std::vector<const char *> phrases;
+        for (const auto & line : lines) {
+            phrases.push_back(line.c_str());
+        }
+        const int n = parakeet_set_phrase_boost(pctx, phrases.data(), (int) phrases.size(), params.phrase_boost);
+        if (!params.no_prints) {
+            fprintf(stderr, "Boosting %zu phrases (%d token sequences) at %.1f\n", phrases.size(), n, params.phrase_boost);
+        }
     }
 
     if (!params.no_prints) {
