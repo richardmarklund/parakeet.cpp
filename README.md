@@ -44,7 +44,7 @@ cmake -B build -DCMAKE_BUILD_TYPE=Release -DGGML_LLAMAFILE=ON -DGGML_NATIVE=OFF 
       -DBUILD_SHARED_LIBS=ON -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON
 ```
 
-The `libggml-cpu-*` libraries must then ship next to the program. On the i5-11400F (22 s clip, 4 threads) that build takes 716–719 ms, the same as `-march=native` (714–721 ms), against 1 056–1 061 ms for a build fixed to AVX2. On an i5-8250U, which has nothing beyond AVX2, it costs nothing: 1 773–1 774 ms against 1 770–1 777 ms.
+The `libggml-cpu-*` libraries must then ship next to the program. It is as fast as `-march=native`, and on an AVX-512 CPU much faster than a build fixed to AVX2; see [Measurements](#one-binary-for-many-x86-cpus-1).
 
 Run under Intel SDE it picks the matching library for Nehalem, Sandy Bridge, Haswell, Skylake-X, Ice Lake, Alder Lake and Sapphire Rapids, and gives the same text on each. On real machines (AWS, 2026-12-13) it picked `zen4` on an AMD EPYC 9R14 (Zen 4) under Linux and `icelake` under Windows, where MSVC builds no `zen4`; `haswell` on an EPYC 7R32 (Zen 2); `sapphirerapids` on a Xeon 8488C; and `skylakex` on a Xeon 8259CL whose hypervisor shows the guest only base AVX-512.
 
@@ -58,7 +58,7 @@ Names and domain words the model rarely saw can be boosted: a text file with one
 
 Each token that continues a phrase the model has already begun gets the score added to its logit before the greedy pick, from the phrase's second token on; a match that breaks gives its bonus back (`parakeet_set_phrase_boost()` in `parakeet.h`, shallow fusion over an Aho-Corasick automaton, the same as in transcribe.cpp). The model has to start a phrase itself, so a name does not replace unrelated speech, and blank frames stay blank. Phrases also match with the case of their first letter flipped, Ö and Š included. Matching starts anew with each call, so a phrase split between two chunks of audio is not boosted. The default score is 3.0, as in transcribe.cpp.
 
-On a Swedish fine-tune of v3 with 573 phrases it takes the word error rate on voice commands from 10.2% to 7.0% at the same speed; see [Measurements](#measurements).
+On a Swedish fine-tune of v3 with 573 phrases it makes 31% fewer word errors on voice commands at the same speed; see [Measurements](#phrase-boosting-1).
 
 ## What the fork changes
 
@@ -75,66 +75,121 @@ Against whisper.cpp v1.9.6, all in `src/parakeet.cpp` unless noted:
 - **BatchNorm with eps.** The conformer convolution module divided by `sqrt(running_var)`; NeMo divides by `sqrt(running_var + 1e-5)`. Stock v3 has two channels with a near-zero running variance and barely notices, but fine-tunes can have hundreds, and then whole words disappear.
 - **Phrase boosting** (above), and `parakeet_tokenize()` splits text with SentencePiece BPE merges instead of by longest match, so it gives the pieces the model writes.
 
-Without phrases, on CPU the text is identical to whisper.cpp except where the BatchNorm eps matters: 1 of 292 LibriSpeech test-clean transcripts with stock v3, a name that both get wrong.
-
 ## Measurements
 
-One 22 s English clip, parakeet-tdt-0.6b-v2. Time is mel + encoder + decoder, model load excluded, average of five clips after a warm-up, three rounds; ranges show the spread between rounds. Measured 2026-12-13.
+Every figure is how much less the fork needs than what it is compared with, for the same work: less time, fewer word errors, less memory. 40% means the fork needs 60% of what the other one does. For ranges, the midpoint is used. Measured 2026-12-13 and 2026-12-14; the raw numbers and the setup are in the folded sections below each table.
 
-"whisper.cpp" is v1.9.6 (`96ec4d98`). "transcribe.cpp" is `fcdf11c` (release 0.6.0) with its own published GGUF models, so the quantization is not the same file format as ours: Q4_K_M and Q8_0 there, q4_0 here. Each project was built with its default flags for the machine (`-march=native` on x86).
+### Speed
 
-**Desktop GPU**
+How much less time the fork takes.
+
+| Machine | Backend | vs whisper.cpp | vs transcribe.cpp |
+|---|---|---|---|
+| Apple M5 | Metal | **43%** | **34%** |
+| RTX 3060 Ti | Vulkan | **28%** | **40%** |
+| RTX 3050 Ti Laptop, Swedish fine-tune, median / p90 | CUDA | not measured | **78% / 63%** |
+| Intel i5-11400F (AVX-512) | CPU, 4 threads | **20%** | **8%** |
+| Intel i5-11400F (AVX-512) | CPU, 6 threads | **21%** | **14%** |
+| Apple M5 | CPU, 4 threads | **12%** | **67%** |
+| Intel i5-8250U (AVX2, 2017 laptop) | CPU, 4 threads | **19%** | not measured |
+| Intel i5-8250U (AVX2, 2017 laptop) | CPU, 8 threads | **23%** | not measured |
+| iPhone 13 (A15), first run / sustained | in an app | **46% / 43%** | not measured |
+| Galaxy A53 (Exynos 1280), first run / sustained | CPU, 2 threads, in an app | **41% / 54%** | not measured |
+
+On x86 the quantized matrix products, which take three quarters of the time, are the same code in the fork and in whisper.cpp; the gain is in everything around them. Without phrases, on CPU the text is identical to whisper.cpp except where the [BatchNorm eps](#what-the-fork-changes) matters: 1 of 292 LibriSpeech test-clean transcripts with stock v3, a name that both get wrong.
+
+<details>
+<summary>Setup and raw numbers</summary>
+
+All rows but the CUDA one: one 22 s English clip, parakeet-tdt-0.6b-v2. Time is mel + encoder + decoder, model load excluded, average of five clips after a warm-up, three rounds; ranges show the spread between rounds.
+
+"whisper.cpp" is v1.9.6 (`96ec4d98`). "transcribe.cpp" is `fcdf11c` (release 0.6.0) with its own published GGUF models, so the quantization is not the same file format as ours: Q4_K_M there, q4_0 here. Each project was built with its default flags for the machine (`-march=native` on x86). The whisper.cpp and fork columns were measured in the same session per machine; the transcribe.cpp columns come from an earlier session the same day. The i5-8250U runs Pop!_OS 24.04 with GCC.
 
 | | whisper.cpp | this fork | transcribe.cpp |
 |---|---|---|---|
-| Apple M5, Metal | 187–190 ms | **106–108 ms** | 161 ms |
-| RTX 3060 Ti, Vulkan | 88–90 ms | **64–65 ms** | 107–108 ms |
+| Apple M5, Metal | 187–190 ms | 106–108 ms | 161 ms |
+| RTX 3060 Ti, Vulkan | 88–90 ms | 64–65 ms | 107–108 ms |
+| i5-11400F, 4 threads | 944–973 ms | 744–782 ms | 822–840 ms (Q8_0: 1 187–1 268 ms) |
+| i5-11400F, 6 threads | 741–746 ms | 581–589 ms | 676–689 ms |
+| Apple M5 CPU, 4 threads | 483–514 ms | 423–451 ms | 1 277–1 350 ms (Q8_0: 1 015–1 088 ms) |
+| i5-8250U, 4 threads | 2 129–2 155 ms | 1 721–1 729 ms | |
+| i5-8250U, 8 threads | 2 042–2 076 ms | 1 579–1 587 ms | |
 
-**Desktop CPU, 4 threads**
-
-| | whisper.cpp q4_0 | this fork q4_0 | transcribe.cpp Q4_K_M | transcribe.cpp Q8_0 |
-|---|---|---|---|---|
-| Intel i5-11400F (AVX-512) | 944–973 ms | **744–782 ms** | 822–840 ms | 1 187–1 268 ms |
-| Apple M5 | 483–514 ms | **423–451 ms** | 1 277–1 350 ms | 1 015–1 088 ms |
-| Intel i5-8250U (AVX2, 2017 laptop) | 2 129–2 155 ms | **1 721–1 729 ms** | not measured | not measured |
-
-On x86 the fork is about 1.25 times faster than whisper.cpp on both machines, and about 1.1 times on the M5. The quantized matrix products, which take three quarters of the time, are the same code; the gain is in everything around them. With 6 threads on the i5-11400F: whisper.cpp 741–746 ms, fork 581–589 ms, transcribe.cpp 676–689 ms. With all 8 hardware threads on the i5-8250U: whisper.cpp 2 042–2 076 ms, fork 1 579–1 587 ms. The text is identical to whisper.cpp on all three machines.
-
-The whisper.cpp and fork columns were measured in the same session per machine; the transcribe.cpp columns come from an earlier session the same day. The i5-8250U runs Pop!_OS 24.04 with GCC.
-
-**Phones** (times real time, higher is better; measured inside the app)
+Phones, times real time (higher is better), measured inside the app:
 
 | | whisper.cpp | this fork |
 |---|---|---|
-| iPhone 13 (A15), first run / sustained | 20× / 20× | 37× / 35× |
-| Galaxy A53 (Exynos 1280, 2 threads), first run / sustained | 4.4× / 3.2× | 7.5× / 6.9× |
+| iPhone 13, first run / sustained | 20× / 20× | 37× / 35× |
+| Galaxy A53, first run / sustained | 4.4× / 3.2× | 7.5× / 6.9× |
 
 The iPhone baseline is the official v1.9.6 xcframework; the fork is built with `GGML_LLAMAFILE=ON`, so that row measures the flag and the code changes together.
 
-**When the cores are busy**
+The CUDA row is described under [Phrase boosting](#phrase-boosting-1) below: 113 ms median and 195 ms p90 for transcribe.cpp, 25 ms and 73 ms for the fork, both with phrases.
 
-| | whisper.cpp | this fork |
-|---|---|---|
-| Windows (MSVC), 8 threads on 6 cores, 2 clips | about 260 s | 15 s |
-| Linux, 6 threads on 4 cores, 2 clips | 24.9 s | 4.0–4.2 s |
-| CPU time burnt in the second after a call, 4 threads | 730 ms | 1 ms |
+</details>
 
-The Windows row and the CPU-time row compare against the fork before its thread changes, where the waiting code was still whisper.cpp's. The first two rows are the cost of asking for more threads than there are free cores. The fork no longer stalls, but it is still slower than asking for the right number (3.4 s with 6 threads on the Windows machine), so pick the thread count with care.
+### Phrase boosting
 
-**Phrase boosting on a fine-tuned model (CUDA)**
+| | WER | vs the fork without phrases | vs transcribe.cpp with phrases |
+|---|---|---|---|
+| this fork q8_0 + phrases | 7.0% | **31% fewer word errors** | **10% fewer word errors**, 6% less VRAM |
 
-[KlangAI Pianissimo](https://huggingface.co/KlangAI/pianissimo-sv), a Swedish fine-tune of parakeet-tdt-0.6b-v3, on an RTX 3050 Ti Laptop GPU (4 GB). 144 short smart-home voice commands recorded in a home, 3 runs each, against human-reviewed transcripts; 573 phrases (device names, rooms, verb and device combinations). Each engine ran behind the same small Wyoming server, alone on the GPU, and the time is from the end of the audio to the transcript, so it includes the server. Measured 2026-12-14.
+The BatchNorm eps fix alone gives 20% fewer word errors on the same model without phrases (10.2% against 12.7%). Before it, the model dropped "Tänd middagsbordet." entirely and cut "Vad blir det för mat i skolan i morgon?" to "Vad blir det för matisk?". whisper.cpp has no phrase boosting and was not measured here.
+
+<details>
+<summary>Setup and raw numbers</summary>
+
+[KlangAI Pianissimo](https://huggingface.co/KlangAI/pianissimo-sv), a Swedish fine-tune of parakeet-tdt-0.6b-v3, on an RTX 3050 Ti Laptop GPU (4 GB). 144 short smart-home voice commands recorded in a home, 3 runs each, against human-reviewed transcripts; 573 phrases (device names, rooms, verb and device combinations). Each engine ran behind the same small Wyoming server, alone on the GPU, and the time is from the end of the audio to the transcript, so it includes the server.
 
 "transcribe.cpp" is `cfa237c` with its phrase boosting and KlangAI's published Q8_0 GGUF. The fork's q8_0 and f16 files were converted from KlangAI's `.nemo` with `models/convert-parakeet-to-ggml.py`.
 
 | | WER | exact (of 144) | median | p90 | VRAM |
 |---|---|---|---|---|---|
 | transcribe.cpp Q8_0 + phrases | 7.8% | 120 | 113 ms | 195 ms | 820 MiB |
-| **this fork q8_0 + phrases** | **7.0%** | **122** | **25 ms** | **73 ms** | **774 MiB** |
+| this fork q8_0 + phrases | 7.0% | 122 | 25 ms | 73 ms | 774 MiB |
 | this fork q8_0, no phrases | 10.2% | 112 | 25 ms | 73 ms | 774 MiB |
 | this fork f16 + phrases | 7.2% | 122 | 33 ms | 81 ms | 1 320 MiB |
 
-Before the BatchNorm eps fix the same q8_0 file without phrases gave 12.7%: it dropped "Tänd middagsbordet." entirely and cut "Vad blir det för mat i skolan i morgon?" to "Vad blir det för matisk?".
+</details>
+
+### When the cores are busy
+
+| | vs whisper.cpp |
+|---|---|
+| Windows (MSVC), 8 threads on 6 cores, 2 clips | **94% less time** |
+| Linux, 6 threads on 4 cores, 2 clips | **84% less time** |
+| CPU time burnt in the second after a call, 4 threads | **over 99% less** |
+
+These are the cost of asking for more threads than there are free cores. The fork no longer stalls, but it is still slower than asking for the right number, so pick the thread count with care.
+
+<details>
+<summary>Setup and raw numbers</summary>
+
+| | whisper.cpp | this fork |
+|---|---|---|
+| Windows (MSVC), 8 threads on 6 cores, 2 clips | about 260 s | 15 s (3.4 s with 6 threads) |
+| Linux, 6 threads on 4 cores, 2 clips | 24.9 s | 4.0–4.2 s |
+| CPU time burnt in the second after a call, 4 threads | 730 ms | 1 ms |
+
+The Windows row and the CPU-time row compare against the fork before its thread changes, where the waiting code was still whisper.cpp's.
+
+</details>
+
+### One binary for many x86 CPUs
+
+The [`GGML_CPU_ALL_VARIANTS`](#one-binary-for-many-x86-cpus) build from above, against other builds of the fork, 4 threads:
+
+| | vs `-march=native` | vs fixed AVX2 build |
+|---|---|---|
+| i5-11400F (AVX-512) | same | **32% less time** |
+| i5-8250U (AVX2) | same | same |
+
+<details>
+<summary>Raw numbers</summary>
+
+22 s clip, 4 threads. i5-11400F: all variants 716–719 ms, `-march=native` 714–721 ms, fixed AVX2 1 056–1 061 ms. i5-8250U: all variants 1 773–1 774 ms, `-march=native` 1 770–1 777 ms.
+
+</details>
 
 Not measured: CUDA with stock models, AMD and Intel GPUs, x86 without AVX2, and energy on phones.
 
