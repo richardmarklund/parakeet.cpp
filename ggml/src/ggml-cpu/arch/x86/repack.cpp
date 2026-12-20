@@ -14,6 +14,7 @@
 #include <cassert>
 #include <cstdlib> // for qsort
 #include <cstdio>  // for GGML_ASSERT
+#include <vector>
 
 #define GGML_CPU_CLANG_WORKAROUND
 #include "../../repack.h"
@@ -2023,20 +2024,190 @@ void ggml_gemv_q2_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
 #endif
 }
 
-void ggml_gemm_q4_0_8x8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
-#if defined(__AVX2__) || defined(__AVX512F__)
-    {
-        // Lookup table to convert signed nibbles to signed bytes
-        __m256i signextendlut = _mm256_castsi128_si256(_mm_set_epi8(-1, -2, -3, -4, -5, -6, -7, -8, 7, 6, 5, 4, 3, 2, 1, 0));
-        signextendlut = _mm256_permute2f128_si256(signextendlut, signextendlut, 0);
+#if defined(__AVX2__)
+// Four signed bytes of one activation column, repeated in every 32-bit lane.
+static inline __m256i q8_0_bytes4_x8(const int8_t * p) {
+    int32_t v;
+    memcpy(&v, p, sizeof(v));
+    return _mm256_set1_epi32(v);
+}
 
-        gemm_q4_b32_8x8_q8_0_lut_avx<block_q4_0x8>(n, s, bs, vx, vy, nr, nc, signextendlut);
+// gemm for Q4_0 weights, eight rows interleaved, and Q8_0 activations, four
+// columns interleaved, with 256-bit vectors.
+//
+// It gives the same floats as gemm_q4_b32_8x8_q8_0_lut_avx, bit for bit: for
+// every row and column
+//
+//     acc = fma(float(dot_b), d_w[b] * d_y[b], acc)       for each block b in order
+//
+// where dot_b is the integer dot product of the 32 weights and activations of
+// block b, which is exact however it is summed.
+//
+// The other kernel gathers weights and activations into 2x2 products with
+// shuffles, about 6.8 uops per dot product and a float conversion for each. Here
+// the eight weight rows sit in the eight 32-bit lanes of a vector, four bytes of
+// each row at a time, and the four matching bytes of one activation column are
+// broadcast against them:
+//
+//   - maddubs wants one unsigned operand, so the weights go in as the nibbles
+//     0..15 (w + 8), and 8 * sum(y) is taken off afterwards. That sum belongs to
+//     the activation block alone and is computed once per block and column.
+//   - a pair of products is at most 2 * 15 * 127, so all eight maddubs results of
+//     a block fit in 16 bits and are added there. One madd then widens to the
+//     eight dot products of the eight rows.
+//   - one conversion, one multiply and one fma per eight dot products.
+//
+// With VNNI the products are added straight into 32 bits instead.
+//
+// The weights of a block are unpacked once for sixteen columns. Builds with
+// AVX-512 use this kernel too: the 512-bit one in gemm_q4_b32_8x8_q8_0_lut_avx
+// is slower than it.
+#if defined(__AVX512VNNI__) && defined(__AVX512VL__)
+#define Q4_0_GEMM_DPBUSD(acc, u, s) _mm256_dpbusd_epi32(acc, u, s)
+#elif defined(__AVXVNNI__)
+#define Q4_0_GEMM_DPBUSD(acc, u, s) _mm256_dpbusd_avx_epi32(acc, u, s)
+#endif
 
-        return;
+static void gemm_q4_0_8x8_q8_0_avx2(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+    constexpr int tile_groups = 4;                // block_q8_0x4 per tile, four columns each
+    constexpr int tile_cols   = 4 * tile_groups;
+
+    const int nb = n / QK8_0;
+
+    const block_q4_0x8 * b_ptr_start = (const block_q4_0x8 *) vx;
+    const block_q8_0x4 * a_ptr_start = (const block_q8_0x4 *) vy;
+
+    const __m256i m4b   = _mm256_set1_epi8(0x0F);
+    const __m256i x88   = _mm256_set1_epi8((char) 0x88);
+    const __m256i x80   = _mm256_set1_epi8((char) 0x80);
+#if !defined(Q4_0_GEMM_DPBUSD)
+    const __m256i ones  = _mm256_set1_epi16(1);
+#endif
+    // The lanes hold the rows in the order (0, 1, 4, 5, 2, 3, 6, 7), see below.
+    // The permutation is its own inverse.
+    const __m256i row_order = _mm256_setr_epi32(0, 1, 4, 5, 2, 3, 6, 7);
+    const __m256i even_lanes = _mm256_setr_epi32(0, 2, 4, 6, 0, 0, 0, 0);
+    // the four scales of a block_q8_0x4
+    const __m128i load_mask = _mm_blend_epi32(_mm_setzero_si128(), _mm_set1_epi32(0xFFFFFFFF), 3);
+
+    // per block and column of the tile: 8 * sum(y), and the scale as a float
+    std::vector<int32_t> corr((size_t) nb * tile_cols);
+    std::vector<float>   d_y((size_t) nb * tile_cols);
+
+    const int n_groups = nr / 4;
+
+    for (int y = 0; y < n_groups; y += tile_groups) {
+        const int ng = MIN(tile_groups, n_groups - y);
+
+        for (int g = 0; g < ng; g++) {
+            const block_q8_0x4 * a_ptr = a_ptr_start + (size_t) (y + g) * nb;
+            for (int b = 0; b < nb; b++) {
+                // A column's 32 bytes are the same 64-bit lane of the four
+                // vectors. y ^ 0x80 is y + 128 as an unsigned byte.
+                __m256i sum = _mm256_setzero_si256();
+                for (int j = 0; j < 4; j++) {
+                    const __m256i v = _mm256_loadu_si256((const __m256i *) (a_ptr[b].qs + 32 * j));
+                    sum = _mm256_add_epi64(sum, _mm256_sad_epu8(_mm256_xor_si256(v, x80), _mm256_setzero_si256()));
+                }
+                sum = _mm256_sub_epi64(sum, _mm256_set1_epi64x(QK8_0 * 128));
+                const __m128i sum4 = _mm256_castsi256_si128(_mm256_permutevar8x32_epi32(sum, even_lanes));
+
+                const size_t at = ((size_t) b * tile_groups + g) * 4;
+                _mm_storeu_si128((__m128i *) &corr[at], _mm_slli_epi32(sum4, 3));
+                _mm_storeu_ps(&d_y[at], _mm256_castps256_ps128(GGML_F32Cx8_REPEAT_LOAD(a_ptr[b].d, load_mask)));
+            }
+        }
+
+        for (int x = 0; x < nc / 8; x++) {
+            const block_q4_0x8 * b_ptr = b_ptr_start + (size_t) x * nb;
+
+            __m256 acc[tile_cols];
+            for (int i = 0; i < tile_cols; i++) {
+                acc[i] = _mm256_setzero_ps();
+            }
+
+            for (int b = 0; b < nb; b++) {
+                // qs holds eight packed bytes of each row at a time: rows 0-3 and
+                // 4-7 with bytes 0-7, then the same rows with bytes 8-15. The
+                // nibbles were stored as w ^ 8; undo that to get w + 8.
+                const __m256 r0123_lo = _mm256_castsi256_ps(_mm256_xor_si256(_mm256_loadu_si256((const __m256i *) (b_ptr[b].qs +  0)), x88));
+                const __m256 r4567_lo = _mm256_castsi256_ps(_mm256_xor_si256(_mm256_loadu_si256((const __m256i *) (b_ptr[b].qs + 32)), x88));
+                const __m256 r0123_hi = _mm256_castsi256_ps(_mm256_xor_si256(_mm256_loadu_si256((const __m256i *) (b_ptr[b].qs + 64)), x88));
+                const __m256 r4567_hi = _mm256_castsi256_ps(_mm256_xor_si256(_mm256_loadu_si256((const __m256i *) (b_ptr[b].qs + 96)), x88));
+
+                // Four packed bytes of each row per lane, rows (0, 1, 4, 5, 2, 3, 6, 7).
+                const __m256i p0 = _mm256_castps_si256(_mm256_shuffle_ps(r0123_lo, r4567_lo, 0x88)); // packed bytes  0-3
+                const __m256i p1 = _mm256_castps_si256(_mm256_shuffle_ps(r0123_lo, r4567_lo, 0xDD)); // packed bytes  4-7
+                const __m256i p2 = _mm256_castps_si256(_mm256_shuffle_ps(r0123_hi, r4567_hi, 0x88)); // packed bytes  8-11
+                const __m256i p3 = _mm256_castps_si256(_mm256_shuffle_ps(r0123_hi, r4567_hi, 0xDD)); // packed bytes 12-15
+
+                // A packed byte has element i in its low nibble and element i + 16 in its high one.
+                const __m256i w0 = _mm256_and_si256(p0, m4b);                       // elements  0-3
+                const __m256i w1 = _mm256_and_si256(p1, m4b);                       // elements  4-7
+                const __m256i w2 = _mm256_and_si256(p2, m4b);                       // elements  8-11
+                const __m256i w3 = _mm256_and_si256(p3, m4b);                       // elements 12-15
+                const __m256i w4 = _mm256_and_si256(_mm256_srli_epi16(p0, 4), m4b); // elements 16-19
+                const __m256i w5 = _mm256_and_si256(_mm256_srli_epi16(p1, 4), m4b); // elements 20-23
+                const __m256i w6 = _mm256_and_si256(_mm256_srli_epi16(p2, 4), m4b); // elements 24-27
+                const __m256i w7 = _mm256_and_si256(_mm256_srli_epi16(p3, 4), m4b); // elements 28-31
+
+                const __m256 d_w = _mm256_permutevar8x32_ps(GGML_F32Cx8_LOAD(b_ptr[b].d), row_order);
+
+                for (int g = 0; g < ng; g++) {
+                    // Column c has its elements 8j..8j+7 at qs[32 * j + 8 * c].
+                    const int8_t * q  = a_ptr_start[(size_t) (y + g) * nb + b].qs;
+                    const size_t   at = ((size_t) b * tile_groups + g) * 4;
+
+                    for (int c = 0; c < 4; c++) {
+                        const int8_t * qc = q + 8 * c;
+
+#if defined(Q4_0_GEMM_DPBUSD)
+                        // two chains, so that one does not wait for the other
+                        __m256i lo = Q4_0_GEMM_DPBUSD(_mm256_setzero_si256(), w0, q8_0_bytes4_x8(qc +   0));
+                        __m256i hi = Q4_0_GEMM_DPBUSD(_mm256_setzero_si256(), w1, q8_0_bytes4_x8(qc +   4));
+                        lo = Q4_0_GEMM_DPBUSD(lo, w2, q8_0_bytes4_x8(qc +  32));
+                        hi = Q4_0_GEMM_DPBUSD(hi, w3, q8_0_bytes4_x8(qc +  36));
+                        lo = Q4_0_GEMM_DPBUSD(lo, w4, q8_0_bytes4_x8(qc +  64));
+                        hi = Q4_0_GEMM_DPBUSD(hi, w5, q8_0_bytes4_x8(qc +  68));
+                        lo = Q4_0_GEMM_DPBUSD(lo, w6, q8_0_bytes4_x8(qc +  96));
+                        hi = Q4_0_GEMM_DPBUSD(hi, w7, q8_0_bytes4_x8(qc + 100));
+
+                        __m256i dot = _mm256_add_epi32(lo, hi);
+#else
+                        __m256i lo = _mm256_maddubs_epi16(w0, q8_0_bytes4_x8(qc +   0));
+                        __m256i hi = _mm256_maddubs_epi16(w1, q8_0_bytes4_x8(qc +   4));
+                        lo = _mm256_add_epi16(lo, _mm256_maddubs_epi16(w2, q8_0_bytes4_x8(qc +  32)));
+                        hi = _mm256_add_epi16(hi, _mm256_maddubs_epi16(w3, q8_0_bytes4_x8(qc +  36)));
+                        lo = _mm256_add_epi16(lo, _mm256_maddubs_epi16(w4, q8_0_bytes4_x8(qc +  64)));
+                        hi = _mm256_add_epi16(hi, _mm256_maddubs_epi16(w5, q8_0_bytes4_x8(qc +  68)));
+                        lo = _mm256_add_epi16(lo, _mm256_maddubs_epi16(w6, q8_0_bytes4_x8(qc +  96)));
+                        hi = _mm256_add_epi16(hi, _mm256_maddubs_epi16(w7, q8_0_bytes4_x8(qc + 100)));
+
+                        // Two 16-bit sums per row, each at most 8 * 2 * 15 * 127 = 30480.
+                        __m256i dot = _mm256_madd_epi16(_mm256_add_epi16(lo, hi), ones);
+#endif
+                        dot = _mm256_sub_epi32(dot, _mm256_set1_epi32(corr[at + c]));
+
+                        const __m256 scale = _mm256_mul_ps(d_w, _mm256_set1_ps(d_y[at + c]));
+                        acc[g * 4 + c] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(dot), scale, acc[g * 4 + c]);
+                    }
+                }
+            }
+
+            for (int i = 0; i < ng * 4; i++) {
+                _mm256_storeu_ps(s + ((size_t) y * 4 + i) * bs + (size_t) x * 8, _mm256_permutevar8x32_ps(acc[i], row_order));
+            }
+        }
     }
-#endif // defined(__AVX2__) || defined(__AVX512F__)
+}
+#endif // defined(__AVX2__)
 
+void ggml_gemm_q4_0_8x8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+#if defined(__AVX2__)
+    gemm_q4_0_8x8_q8_0_avx2(n, s, bs, vx, vy, nr, nc);
+#else
     ggml_gemm_q4_0_8x8_q8_0_generic(n, s, bs, vx, vy, nr, nc);
+#endif
 }
 
 void ggml_gemm_q4_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
