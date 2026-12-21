@@ -35,6 +35,7 @@ add_library(parakeet
             ../include/parakeet.h
             ../include/parakeet-vad.h
             parakeet-arch.h
+            parakeet-subsample.h
             parakeet-vad-arch.h
             parakeet.cpp
             parakeet-vad.cpp

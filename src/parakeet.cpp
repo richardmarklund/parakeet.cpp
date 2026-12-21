@@ -1,6 +1,7 @@
 #include "parakeet.h"
 #include "parakeet-arch.h"
 #include "parakeet-bpe.h"
+#include "parakeet-subsample.h"
 #include "parakeet-phrase-boost.h"
 
 #include "ggml.h"
@@ -1685,23 +1686,18 @@ static struct ggml_cgraph * parakeet_build_graph_encode(parakeet_context & pctx,
         return ggml_reshape_3d(ctx0, y, w->ne[3], x->ne[1], x->ne[2]);
     };
 
-    // conv 0: one input channel, 3x3, stride 2 -> [chan, freq, time]
+    // true when the encoder runs on the CPU backend (no GPU in use)
+    const bool cpu_encoder = pstate.backends.size() == 1 && !parakeet_backend_is_gpu(pstate.backends[0]);
+
+    // First convolution and stride-2 depthwise convolution.
     struct ggml_tensor * cur;
     {
-        ggml_tensor * w   = model.enc_pre_conv_0_w;
-        ggml_tensor * col = ggml_im2col(ctx0, w, mel, 2, 2, 1, 1, 1, 1, true, GGML_TYPE_F32); // [1, OH, OW, kw*kh]
-        cur = ggml_mul_mat(ctx0,
-                ggml_reshape_2d(ctx0, w, w->ne[0] * w->ne[1], w->ne[3]),
-                ggml_reshape_2d(ctx0, col, col->ne[0], col->ne[1] * col->ne[2]));
-        cur = ggml_reshape_3d(ctx0, cur, n_sub_chan, col->ne[1], col->ne[2]);
+        ggml_tensor * w = model.enc_pre_conv_0_w;
+        ggml_tensor * col = ggml_im2col(ctx0, w, mel, 2, 2, 1, 1, 1, 1, true, GGML_TYPE_F32);
+        cur = parakeet_subsample(ctx0, col, ggml_reshape_2d(ctx0, w, w->ne[0] * w->ne[1], w->ne[3]),
+                bias_c(model.enc_pre_conv_0_b), dw_kernel(model.enc_pre_conv_2_w), cpu_encoder);
     }
-    cur = ggml_add(ctx0, cur, bias_c(model.enc_pre_conv_0_b));
-    ggml_set_name(cur, "pre_conv_0");
 
-    cur = ggml_relu(ctx0, cur);
-    ggml_set_name(cur, "pre_conv_0_relu");
-
-    cur = to_cwh(ggml_conv_2d_dw_direct(ctx0, dw_kernel(model.enc_pre_conv_2_w), to_whcn(cur), 2, 2, 1, 1, 1, 1));
     cur = ggml_add(ctx0, cur, bias_c(model.enc_pre_conv_2_b));
     ggml_set_name(cur, "pre_conv_2");
 
@@ -1762,9 +1758,6 @@ static struct ggml_cgraph * parakeet_build_graph_encode(parakeet_context & pctx,
         ggml_set_name(local_mask, "local_mask");
         ggml_set_input(local_mask);
     }
-
-    // true when the encoder runs on the CPU backend (no GPU in use)
-    const bool cpu_encoder = pstate.backends.size() == 1 && !parakeet_backend_is_gpu(pstate.backends[0]);
 
     const int n_head_pos = hparams.n_audio_head;
     const bool pos_cached = !local_attn && pstate.pos_cache_use && pstate.pos_cache_window >= window_size;
@@ -2017,15 +2010,11 @@ static struct ggml_cgraph * parakeet_build_graph_encode(parakeet_context & pctx,
 
                     ggml_format_name(rel_pos_scores, "enc_%d_attn_rel_pos_shifted", il);
 
-                    rel_pos_scores = ggml_view_3d(ctx0, rel_pos_scores,
-                                                  content_scores->ne[0],
-                                                  content_scores->ne[1],
-                                                  rel_pos_scores->ne[2],
-                                                  rel_pos_scores->nb[1],
-                                                  rel_pos_scores->nb[2],
-                                                  0);
-                    rel_pos_scores = ggml_cont(ctx0, rel_pos_scores);
-                    ggml_format_name(rel_pos_scores, "enc_%d_attn_rel_pos_shifted_view", il);
+                    // CPU ADD can read the shifted rows directly.
+                    if (!cpu_encoder) {
+                        rel_pos_scores = ggml_cont(ctx0, rel_pos_scores);
+                        ggml_format_name(rel_pos_scores, "enc_%d_attn_rel_pos_shifted_view", il);
+                    }
                 }
 
                 struct ggml_tensor * attn_scores = ggml_add(ctx0, content_scores, rel_pos_scores);
@@ -2083,13 +2072,18 @@ static struct ggml_cgraph * parakeet_build_graph_encode(parakeet_context & pctx,
                 ggml_format_name(cur, "enc_%d_conv_glu", il);
             }
 
-            cur = ggml_cont(ctx0, ggml_transpose(ctx0, cur));
-
             // use ggml_ssm_conv for f32 precision
             const int dw_pad = (hparams.n_conv_kernel - 1) / 2;
-            cur = ggml_pad(ctx0, cur, dw_pad, 0, 0, 0);
-            cur = ggml_roll(ctx0, cur, dw_pad, 0, 0, 0);
-            cur = ggml_pad(ctx0, cur, dw_pad, 0, 0, 0);
+            cur = ggml_transpose(ctx0, cur);
+            if (cpu_encoder) {
+                // PAD can read strided input and pad both sides in one pass.
+                cur = ggml_pad_ext(ctx0, cur, dw_pad, dw_pad, 0, 0, 0, 0, 0, 0);
+            } else {
+                cur = ggml_cont(ctx0, cur);
+                cur = ggml_pad(ctx0, cur, dw_pad, 0, 0, 0);
+                cur = ggml_roll(ctx0, cur, dw_pad, 0, 0, 0);
+                cur = ggml_pad(ctx0, cur, dw_pad, 0, 0, 0);
+            }
             ggml_format_name(cur, "enc_%d_conv_dw_pad", il);
 
             cur = ggml_ssm_conv(ctx0, cur, layer.conv_dw_w);
@@ -3230,16 +3224,15 @@ struct parakeet_state * parakeet_init_state(parakeet_context * ctx) {
         return nullptr;
     }
 
-    const int batch_size = ctx->model.hparams.n_audio_ctx;
-
-    state->logits.reserve(ctx->vocab.n_vocab * batch_size);
-
-    state->batch = parakeet_batch_init(batch_size);
+    // Greedy TDT predicts and scores one token at a time, regardless of
+    // the number of encoder frames. Size the decoder graph the same way.
+    constexpr int n_tokens = 1;
+    state->batch = parakeet_batch_init(n_tokens);
 
     {
         const int n_audio_state    = ctx->model.hparams.n_audio_state;
         const int subsampl_factor  = ctx->model.hparams.subsampling_factor;
-        const int n_frames_max     = (batch_size + subsampl_factor - 1) / subsampl_factor;
+        const int n_frames_max     = (ctx->model.hparams.n_audio_ctx + subsampl_factor - 1) / subsampl_factor;
 
         if (!parakeet_enc_state_init(*state, parakeet_backend_decode(state->backends), n_audio_state, n_frames_max)) {
             PARAKEET_LOG_ERROR("%s: parakeet_enc_state_init() failed\n", __func__);
@@ -3305,9 +3298,6 @@ struct parakeet_state * parakeet_init_state(parakeet_context * ctx) {
 
         bool ok = parakeet_sched_graph_init(state->sched_decode, backends_decode,
                 [&]() {
-                    const auto & hparams = ctx->model.hparams;
-                    const int n_tokens = hparams.n_audio_ctx; // Use audio ctx for Parakeet
-
                     parakeet_batch_prep_legacy(state->batch, nullptr, n_tokens, 0, 0);
 
                     return parakeet_build_graph_prediction(*ctx, *state, state->batch, true);
