@@ -341,6 +341,11 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
             endif()
             if (GGML_AVX_VNNI)
                 list(APPEND ARCH_DEFINITIONS __AVXVNNI__ GGML_AVX_VNNI)
+                # clang-cl checks the target features of intrinsics, and
+                # /arch:AVX2 does not include AVX-VNNI
+                if (CMAKE_C_COMPILER_ID STREQUAL "Clang")
+                    list(APPEND ARCH_FLAGS -mavxvnni)
+                endif()
             endif()
             if (GGML_BMI2)
                 # MSVC does not define macro __BMI2__
