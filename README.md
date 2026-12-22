@@ -69,7 +69,7 @@ Against whisper.cpp v1.9.6, all in `src/parakeet.cpp` unless noted:
 - **Relative position shift as a view** instead of a copy.
 - **A thread pool that lives across graph computes**, and that is put to sleep when a call returns, so idle threads do not keep spinning.
 - **Faster pre-encode on CPU**, contiguous Q for the attention content scores, mel filters that skip their zero bins, and scale and mask inside the softmax when the encoder runs on the CPU.
-- **ggml:** tinyBLAS takes f32 matrix products of any size. Waiting threads yield after a bounded spin, and pause on MSVC, where the spin-wait was an empty loop. This one follows a patch in [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp).
+- **ggml.** tinyBLAS takes f32 matrix products of any size. CPU workers spin briefly at a barrier, then yield, following a patch in [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp) that also adds the missing pause on MSVC. On x86-64 Windows and Linux with at least four active workers, long waits put workers to sleep until the last one arrives. This frees up CPU time when other programs are busy.
 - **ggml Vulkan:** runs on Mali (Android) without crashing. It is slower than the CPU there, so it is not worth using.
 - **ggml, MSVC:** with `GGML_CPU_ALL_VARIANTS`, a CPU with AVX-512 but without VBMI (Skylake-X, Cascade Lake) no longer loads a backend built with VBMI.
 - **BatchNorm with eps.** The conformer convolution module divided by `sqrt(running_var)`; NeMo divides by `sqrt(running_var + 1e-5)`. Stock v3 has two channels with a near-zero running variance and barely notices, but fine-tunes can have hundreds, and then whole words disappear.
