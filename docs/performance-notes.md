@@ -113,6 +113,13 @@ blocks in slabs of 12) reaches 1.21–1.26 on four threads and 1.24–1.25 on si
 - **The rest of the profile**: the f32 matmul (see 2026-12-20), the small ops, and the waiting
   inside the matmul were not touched this time.
 - **The README's tables** compare against upstream and were not measured again.
+- **Sending the kernels upstream.** ggml's own q4_0 kernels for this layout
+  (`gemm_q4_b32_8x8_q8_0_lut_avx` and its gemv) are, in llama.cpp's master of 2026-12-22, byte for
+  byte the code this fork started from. Alone on an i5-11400F the fork's gemm is 2.6–2.9 times
+  faster than that with haswell flags, 2.3 times with skylakex flags and 1.8 times with icelake
+  flags (0.58–0.67, 0.52 and 0.40 ns per dot product against 0.22–0.24), and the gemv 1.7–1.95
+  times, with the same floats. Nothing has been sent upstream. The gemm of `1249b55d` is the
+  simplest to offer: 2.4 times with haswell flags, no compiler attribute and no stack buffers.
 
 ### Threads and power: findings for the app
 
