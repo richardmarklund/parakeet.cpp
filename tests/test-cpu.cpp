@@ -1,47 +1,10 @@
 #include "parakeet-subsample.h"
 #include "ggml-backend.h"
 
-#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <random>
-#include <thread>
 #include <vector>
-
-// Make one worker late enough for the others to sleep at a barrier. Each
-// step reads a neighbour's previous result, including the late worker's.
-static bool check_barriers(ggml_backend_t cpu) {
-    ggml_context * ctx = ggml_init({ 2 * 1024 * 1024, nullptr, false });
-    const int width = 17;
-    const int steps = 8;
-    ggml_tensor * x = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, width);
-    for (int i = 0; i < width; ++i) {
-        ggml_get_data_f32(x)[i] = (float) i;
-    }
-
-    auto shift = [](ggml_tensor * dst, const ggml_tensor * src, int ith, int nth, void *) {
-        if (ith == 0) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
-        for (int64_t i = ith; i < dst->ne[0]; i += nth) {
-            ggml_get_data_f32(dst)[i] = ggml_get_data_f32(src)[(i + 1) % src->ne[0]] + 1.0f;
-        }
-    };
-    for (int i = 0; i < steps; ++i) {
-        x = ggml_map_custom1(ctx, x, shift, GGML_N_TASKS_MAX, nullptr);
-    }
-    ggml_cgraph * graph = ggml_new_graph(ctx);
-    ggml_build_forward_expand(graph, x);
-    bool ok = ggml_backend_graph_compute(cpu, graph) == GGML_STATUS_SUCCESS;
-    for (int i = 0; ok && i < width; ++i) {
-        ok = ggml_get_data_f32(x)[i] == (float) ((i + steps) % width + steps);
-    }
-    if (!ok) {
-        fprintf(stderr, "Incorrect result after delayed worker at CPU barrier\n");
-    }
-    ggml_free(ctx);
-    return ok;
-}
 
 static bool compare_subsample(ggml_backend_t cpu, int freq, int frames, int channels) {
     ggml_context * ctx = ggml_init({ 32 * 1024 * 1024, nullptr, false });
@@ -211,10 +174,9 @@ int main() {
     if (!cpu) {
         return 1;
     }
-    bool ok = check_barriers(cpu);
     // Both sides of the first slice boundary, a final single row, the
     // switch to larger slices, and the full length of a 32 s batch.
-    ok &= compare_subsample(cpu, 64, 65, 256);
+    bool ok = compare_subsample(cpu, 64, 65, 256);
     for (int frames : { 1, 63, 64, 65, 66, 127, 128, 129, 1024, 1025, 1600, 1601 }) {
         ok &= compare_subsample(cpu, 5, frames, 16);
     }

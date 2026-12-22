@@ -498,7 +498,6 @@ struct ggml_threadpool {
     atomic_int n_graph;       // updated when there is work to be done (i.e each graph) holds graph and active thread counts.
     atomic_int GGML_CACHE_ALIGN n_barrier;
     atomic_int GGML_CACHE_ALIGN n_barrier_passed;
-    atomic_int n_barrier_waiters;
     atomic_int GGML_CACHE_ALIGN current_chunk; // currently processing chunk during Mat_Mul, shared between all the threads.
 
     // these are atomic as an annotation for thread-sanitizer
@@ -554,15 +553,9 @@ static inline void ggml_thread_cpu_relax(void) {
 static inline void ggml_thread_cpu_relax(void) {;}
 #endif
 
-// On busy x86 desktops a worker that yields can immediately get the CPU
-// back while another worker is still descheduled. Sleep on long waits
-// there. The same change slowed down two-thread ARM calls.
-#if (defined(__x86_64__) || defined(_M_X64)) && !defined(_M_ARM64EC) && \
-    (defined(_WIN32) || (defined(__linux__) && !defined(__ANDROID__)))
-#define GGML_BARRIER_SLEEP 1
-#else
-#define GGML_BARRIER_SLEEP 0
-#endif
+// pause-spins in ggml_barrier() before a waiter yields its core: large enough
+// that a barrier where everyone is arriving never yields
+#define GGML_BARRIER_SPIN_BEFORE_YIELD 4096
 
 //
 // NUMA support
@@ -608,9 +601,6 @@ void ggml_barrier(struct ggml_threadpool * tp) {
 #ifdef GGML_USE_OPENMP
     #pragma omp barrier
 #else
-    // On small teams the cost of waking workers can outweigh the saving
-    // even under load (three batch threads on two physical cores).
-    const bool sleep_on_wait = GGML_BARRIER_SLEEP && n_threads >= 4;
     int n_passed = atomic_load_explicit(&tp->n_barrier_passed, memory_order_relaxed);
 
     // enter barrier (full seq-cst fence)
@@ -622,33 +612,17 @@ void ggml_barrier(struct ggml_threadpool * tp) {
 
         // exit barrier (full seq-cst fence)
         atomic_fetch_add_explicit(&tp->n_barrier_passed, 1, memory_order_seq_cst);
-        if (sleep_on_wait && atomic_load_explicit(&tp->n_barrier_waiters, memory_order_seq_cst)) {
-            ggml_mutex_lock(&tp->mutex);
-            ggml_cond_broadcast(&tp->cond);
-            ggml_mutex_unlock(&tp->mutex);
-        }
         return;
     }
 
-    // Give up the CPU after a bounded spin so a preempted worker can run.
-    const int spin_limit = sleep_on_wait ? 256 : 4096;
+    // wait for other threads. A pause does not give up the core: with more
+    // threads than free cores, waiters would spin through their whole time
+    // slice while the thread they wait for is not running. After a bounded
+    // spin they yield instead.
     int spin = 0;
     while (atomic_load_explicit(&tp->n_barrier_passed, memory_order_relaxed) == n_passed) {
-        if (++spin < spin_limit) {
+        if (++spin < GGML_BARRIER_SPIN_BEFORE_YIELD) {
             ggml_thread_cpu_relax();
-        } else if (sleep_on_wait) {
-            // Register before rechecking the generation. With both pairs
-            // seq-cst, either the last worker sees a waiter or we see the
-            // new generation. The mutex closes the gap between the check
-            // and sleeping. The pool also signals this condition for work.
-            ggml_mutex_lock_shared(&tp->mutex);
-            atomic_fetch_add_explicit(&tp->n_barrier_waiters, 1, memory_order_seq_cst);
-            while (atomic_load_explicit(&tp->n_barrier_passed, memory_order_seq_cst) == n_passed) {
-                ggml_cond_wait(&tp->cond, &tp->mutex);
-            }
-            atomic_fetch_add_explicit(&tp->n_barrier_waiters, -1, memory_order_relaxed);
-            ggml_mutex_unlock_shared(&tp->mutex);
-            break;
         } else {
             sched_yield();
             spin = 0;
@@ -3378,7 +3352,6 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
         threadpool->n_graph          = 0;
         threadpool->n_barrier        = 0;
         threadpool->n_barrier_passed = 0;
-        threadpool->n_barrier_waiters = 0;
         threadpool->current_chunk    = 0;
         threadpool->stop             = false;
         threadpool->pause            = tpp->paused;

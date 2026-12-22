@@ -35,10 +35,13 @@ each round, so every round has the same part of the lecture.
   towards short calls after a pause but does not explain the whole 13 %.
 - Not tested: English, four threads, Zoom together with other heavy programs.
 
-Ripsa pins v1.9.6-11 (`b553a5ea`), which does not have the change. Scripts and raw results are in
+The change was reverted on main after this test. Ripsa pins v1.9.6-11 (`b553a5ea`), which never
+had it. Scripts and raw results are in
 `~/parakeet-perf/t490/zoomab/`. New live measurements should include calls of 2-3 s, one per second.
 
 ## 2026-12-22 – CPU workers waiting on a busy laptop
+
+Reverted on main after the meeting test above. The text below describes the change as it was.
 
 The app decides how many threads to use. At a barrier the engine waits for all workers
 to finish the current operation. A worker that yields can immediately get the CPU back

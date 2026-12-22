@@ -23,12 +23,12 @@ target_include_directories(${BPE_TEST} PRIVATE ../src)
 add_test(NAME ${BPE_TEST} COMMAND ${BPE_TEST})
 set_tests_properties(${BPE_TEST} PROPERTIES LABELS "unit")
 
-# CPU barriers, convolution slices and Q4 matrix products, no model required.
+# CPU convolution slices and Q4 matrix products, no model required.
 add_executable(test-cpu test-cpu.cpp)
 target_include_directories(test-cpu PRIVATE ../src)
 target_link_libraries(test-cpu PRIVATE ggml)
 add_test(NAME test-cpu COMMAND test-cpu)
-set_tests_properties(test-cpu PROPERTIES LABELS "unit" TIMEOUT 60)
+set_tests_properties(test-cpu PROPERTIES LABELS "unit")
 
 # VAD test tests VAD in isolation
 set(VAD_TEST test-vad)
