@@ -30,3 +30,7 @@ pinnar versionen i `asr-engine.env`. Regler för prestanda- och kvalitetsarbete:
   taket och erbjud den minsta versionen med radantal bredvid vinsten.
   Tillägg (ny funktion, nytt anrop) är lättare att bära genom upstream-synkar
   än omskrivningar av befintliga rader.
+
+Vad som redan är undersökt, vad det gav och vad som valdes bort står i
+`docs/performance-notes.md`. Läs den innan du föreslår något, och fyll på den
+när en undersökning är klar, också när inget mergas.
