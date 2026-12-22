@@ -5,6 +5,39 @@ why. The newest investigation comes first. Add to this file when an investigatio
 nothing is merged: the dead ends are the part that is otherwise lost. The rules for this kind of
 work are in `AGENTS.md`.
 
+## 2026-12-22 – the wait change in a real Zoom meeting
+
+The barrier change `ded6503f` (next section) was tested in the app: Ripsa 0.4.28-alpha.3 built
+twice for Windows (clang-cl), with engine `3d936573` (A) and `ded6503f` (B). Zenbook (i5-8250U,
+Windows 11, Balanced), Zoom app with one lecturer on video, Online, Live, Pianissimo q4_0 on the
+CPU, six threads, five minutes per round in the order A, B, B, A. The sender restarted before
+each round, so every round has the same part of the lecture.
+
+| | A | B |
+|---|---|---|
+| AC, compute per call | 178, 177 ms | 200, 202 ms |
+| AC, spoken word to final text, median | 2.35, 2.22 s | 2.37, 2.27 s |
+| AC, the same, p90 | 3.29, 3.24 s | 3.31, 3.35 s |
+| Battery, compute per call | 393, 443 ms | 383, 444 ms |
+| Battery, spoken word to final text, median | 2.60, 2.63 s | 2.70, 2.67 s |
+| Battery, the same, p90 | 3.49, 3.66 s | 3.49, 3.54 s |
+
+- On AC, B needed about 13 % more compute, in both rounds and in every 30-second checkpoint.
+  On battery there was no difference beyond the variation between rounds. Time to final text did
+  not improve in either case. The meeting is not the sustained load the change was made for.
+- One B round on battery lost a sentence of about three seconds that the other seven rounds have.
+  It happened once and the cause is unknown.
+- Batch with Zoom running, bench tool, seven threads: no clear difference on AC or on battery
+  (battery 2959 ms per call for A, 2904 ms for B, four runs each), same token hashes.
+- The app's live calls average 2.4 s of audio, about one per second. The bench rhythm used before
+  (3-13 s windows every 2 s) showed only 1.5 % in the same meeting. With 2.4 s and 6 s clips the
+  first call of a run was about 5-7 % slower with B and the following calls 1-2 %. That points
+  towards short calls after a pause but does not explain the whole 13 %.
+- Not tested: English, four threads, Zoom together with other heavy programs.
+
+Ripsa pins v1.9.6-11 (`b553a5ea`), which does not have the change. Scripts and raw results are in
+`~/parakeet-perf/t490/zoomab/`. New live measurements should include calls of 2-3 s, one per second.
+
 ## 2026-12-22 – CPU workers waiting on a busy laptop
 
 The app decides how many threads to use. At a barrier the engine waits for all workers
