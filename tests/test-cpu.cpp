@@ -195,6 +195,8 @@ int main() {
             }
         }
     }
+    // The columns that go one by one take 128 blocks at a time.
+    ok &= compare_q4_repacked(cpu, 24, 130, 7);
     // The engine's shapes, with the rows shared out between threads.
     set_threads(cpu, 6);
     ok &= compare_q4_repacked(cpu, 1024, 32, 163);
