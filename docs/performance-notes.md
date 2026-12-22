@@ -5,6 +5,38 @@ why. The newest investigation comes first. Add to this file when an investigatio
 nothing is merged: the dead ends are the part that is otherwise lost. The rules for this kind of
 work are in `AGENTS.md`.
 
+## 2026-12-22 – four or six live threads in the app
+
+The app uses logical processors − 2 threads in live (at most 6) and − 1 in batch: 6 and 7 on a
+4-core laptop with 8 threads. Tested against 4 and 4 in Ripsa itself (app main `b029ac6e`, engine
+v1.9.6-11, Zenbook i5-8250U, Windows 11, Balanced, Pianissimo q4_0 on the CPU). One build that
+read the thread counts from a file, the app restarted before each round, orders balanced.
+
+Compute per live call, ms, one value per round:
+
+| | 6 threads | 4 threads |
+|---|---|---|
+| Battery, no meeting | 310 311 343 529 616 623 625 628 631 637 (mean 525) | 304 305 312 356 388 394 409 413 425 454 (mean 376) |
+| Battery, Zoom meeting | 489 393 | 442 480 |
+| AC, no meeting | 162 160 160 158 | 178 176 178 176 |
+| AC, Zoom meeting | 180 185 181 | 197 203 204 |
+
+- **Battery without a meeting: 28 % less compute with 4 threads.** With 6 threads most rounds ran
+  in a slow state for the whole round, about twice the time and twice the CPU use. With 4 threads
+  no round was above 454 ms. The cause of the slow state is unknown. In the last twelve rounds the
+  median time to final text was 3.3 s with 6 threads and 2.9 s with 4 (mean of the medians).
+- **Battery with Zoom: no clear difference.**
+- **AC: 4 threads cost about 11 %**, 17-19 ms per call, with no visible effect on time to text.
+- **Batch should keep 7 threads.** On battery 4 threads took 5 % longer without a meeting and 9 %
+  longer with Zoom (bench tool, four runs each, same token hashes).
+- The bench rhythm (3-13 s windows every 2 s) had shown 23 % on battery. The app's short calls
+  give another picture per round but a similar mean.
+- Not tested: a T490, other processors, Linux, English.
+- Plugging in the charger starts Windows' automatic maintenance (WinSAT, defragmentation, component
+  cleanup). It disturbed two rounds, which are left out. Wait until it is done before measuring.
+
+Scripts and raw results are in `~/parakeet-perf/t490/threads/`.
+
 ## 2026-12-22 – the wait change in a real Zoom meeting
 
 The barrier change `ded6503f` (next section) was tested in the app: Ripsa 0.4.28-alpha.3 built
