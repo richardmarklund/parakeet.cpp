@@ -5,6 +5,64 @@ why. The newest investigation comes first. Add to this file when an investigatio
 nothing is merged: the dead ends are the part that is otherwise lost. The rules for this kind of
 work are in `AGENTS.md`.
 
+## 2026-12-22 – CPU workers waiting on a busy laptop
+
+The app decides how many threads to use. At a barrier the engine waits for all workers
+to finish the current operation. A worker that yields can immediately get the CPU back
+while the worker it needs is still waiting to run. After a short spin it now sleeps on the
+pool's condition variable until the last worker arrives. The change to `ggml_barrier`
+(35 lines added, 8 removed) applies to the native thread pool on x86-64 Windows and Linux
+with at least four active workers.
+
+The first tests (`d7cd9b6c` against v1.9.6-10) saved 35–43 % per call on the i5-8250U on AC
+with continuous competing work. The same patch rebased onto `3d936573` is `ded6503f`. Both
+sides of the new comparison include the AVX2 kernels `601ba0a7` and `b553a5ea`.
+
+Whole calls in ms on the Zenbook (i5-8250U, Windows 11, Balanced, AC, clang-cl). With three
+other busy processes in live or two in batch, nine threads compete for eight logical processors.
+Each build ran twice in opposite orders. Token hashes including timestamps and probabilities
+matched in each comparison with Pianissimo and Parakeet TDT 0.6B v2, both q4_0.
+
+| Model and mode | Workers | Other busy processes | Main | With sleep | Time saved |
+|---|---:|---:|---:|---:|---:|
+| Swedish live | 6 | 0 | 377.4 | 377.5 | 0.0 % |
+| Swedish batch | 7 | 0 | 1636 | 1631 | 0.3 % |
+| Swedish live, every 2 s | 6 | 3 | 855 | 514 | 39.9 % |
+| Swedish batch | 7 | 2 | 3967 | 1896 | 52.2 % |
+| English live | 6 | 3 | 836 | 534 | 36.1 % |
+| English batch | 7 | 2 | 3635 | 1844 | 49.3 % |
+
+Each live run used ten overlapping windows growing from 3 s to 8–13 s. Each batch run used
+31, 32 and 32 s. Calls ran back to back except for the paced test. In that test the 13 s
+window took 1306 → 780 ms. Dropping the first call of each run still gave 36 % less time.
+With short bursts of background work averaging 0.4 logical processors, Swedish live was
+effectively unchanged (458 → 460 ms). Sustained CPU contention is where this helped.
+
+To separate the effect of the wait from the effect of a thread cap, we also ran both builds
+with four and six threads, Swedish live, back to back on the same laptop on AC (ms per call).
+
+| Other busy processes | Main, 4 | Main, 6 | With sleep, 4 | With sleep, 6 |
+|---|---:|---:|---:|---:|
+| 1 | 541 | 487 | 554 | 501 |
+| 3 | 703 | 864 | 729 | 564 |
+
+With one competitor, six threads on main were fastest. With three, capping main at four
+helped, but six with the new wait was faster still. At four threads the change cost 2.5–3.7 %.
+The app's thread policy is unchanged.
+
+On Linux (i5-11400F, AVX2, release image GCC 13.3, both the engine and load limited to four
+cores and eight logical processors), the change saved 45–57 % in live and 42–45 % in batch
+under that load. Without added load, live calls took 1.6–2.5 % longer and batch was within
+1.1 %. These are engine timings with synthetic load. The tests did not measure a meeting,
+time to visible text or the effect of this change on battery.
+
+Shortening the spin while continuing to yield did not fix the Windows stalls. The pool's
+existing condition variable gave similar results to Windows WaitOnAddress without a new
+dependency. Sleeping hurt smaller worker groups in early tests. On the Galaxy A53 with two
+threads, live took 7.5 % longer and batch 3.2 % longer. The final change leaves the ARM
+barrier instructions unchanged. Two and three workers on x86 also keep the previous wait
+loop. Test logs and scripts are in `~/parakeet-perf/t490/main/`.
+
 ## 2026-12-22: the x86 CPU path on four-core laptops
 
 The question was what more can be done for laptops like the ThinkPad T490 (i5-8365U, 4 cores,
@@ -136,9 +194,9 @@ nothing here was changed. Measured on the i5-8250U with the first commit, ms per
 - With background load on battery the picture is mixed. With three processes that each keep a
   logical processor busy: 1393 ms at 6 threads, 1146 ms at 4. With one such process: 807 ms at 6,
   929 ms at 4. Runs vary by about 8 %.
-- Not measured: the same with background load on AC, and anything with a real video call. A busy
-  loop is not a meeting. A thread cap at the number of physical cores is a candidate, and the place
-  to decide it is the app's own meeting test, on battery and on AC.
+- The later barrier tests above cover background load on AC with both kernels and calls back to
+  back. A thread cap at the number of physical cores is a candidate to evaluate in the app's
+  own meeting test, on battery and on AC.
 - On AC, calls back to back heat the CPU to 95 °C and batch calls slow by about 13 % within 20
   calls. The live rhythm stays near 65–70 °C and has no wake-up penalty.
 - Raising the process's quality of service on battery did not change the compute time. The model
@@ -163,10 +221,6 @@ nothing here was changed. Measured on the i5-8250U with the first commit, ms per
 
 ## Earlier investigations, in short
 
-- **2026-12-22, sleeping at barriers.** A change that lets x86 workers sleep through long barrier
-  waits is on branch `hjord/parakeet-cpp-0d85abc8f18007a9` (`d7cd9b6c`). Its author measured about
-  35–43 % less time per call on the i5-8250U with two or three competing busy processes, and no
-  change on an idle machine. Not merged when this was written.
 - **2026-12-21, peak memory.** The first encoder convolution runs in slices on the CPU: 12–24 %
   lower peak memory, same output. Merged as v1.9.6-10.
 - **2026-12-21, fallback kernels.** An SSE2/SSSE3 q4_0 dot product for x86 without AVX and a
